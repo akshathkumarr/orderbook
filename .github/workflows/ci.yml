@@ -37,3 +37,7 @@ jobs:
       - name: Benchmark (smoke run)
         if: matrix.build == 'Release'
         run: ./build/lob_bench --ops 200000
+
+      - name: Market-making simulator (smoke run)
+        if: matrix.build == 'Release'
+        run: ./build/mm_sim compare --sessions 20
