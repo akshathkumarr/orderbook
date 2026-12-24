@@ -3,6 +3,7 @@ cmake-build-*/
 .cache/
 compile_commands.json
 *.csv
+!docs/data/*.csv
 .DS_Store
 .vscode/
 .idea/

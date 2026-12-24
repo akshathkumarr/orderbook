@@ -1,6 +1,6 @@
 # orderbook
 
-A limit order book and matching engine in modern C++ (C++20): price-time priority, limit / market / IOC / FOK orders, cancel and modify, sub-microsecond latency, and a test suite that checks the optimized engine against a brute-force reference model on 100,000 random operations.
+A limit order book and matching engine in modern C++ (C++20): price-time priority, limit / market / IOC / FOK orders, cancel and modify, sub-microsecond latency, and a test suite that checks the optimized engine against a brute-force reference model on 100,000 random operations. On top of it sits a **market-making simulator** that runs quoting strategies against informed and noise traders, through the real matching engine.
 
 ```
 == Aggressive buy 120 @ 10020 sweeps two ask levels
@@ -58,9 +58,10 @@ Requires CMake ≥ 3.20 and a C++20 compiler (GCC 11+, Clang 14+, Apple Clang 15
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-ctest --test-dir build --output-on-failure    # 59 tests
+ctest --test-dir build --output-on-failure    # 94 tests
 ./build/lob_demo                               # walkthrough
 ./build/lob_bench                              # latency benchmark
+./build/mm_sim compare                         # market-making strategies
 ```
 
 Sanitizer build (AddressSanitizer + UndefinedBehaviorSanitizer):
@@ -72,7 +73,7 @@ ctest --test-dir build-asan
 
 ## Testing
 
-59 GoogleTest cases in four suites:
+94 GoogleTest cases:
 
 | Suite | What it covers |
 |---|---|
@@ -80,10 +81,76 @@ ctest --test-dir build-asan
 | `OrderTypesTest` | market sweeps and never resting; IOC partial fills; FOK all-or-nothing, including the exact-liquidity boundary and leaving the book untouched on reject |
 | `MatchingEngine` | symbol registry, book isolation, engine-wide unique ids, routing cancel/modify by id, forgetting filled orders, trade statistics |
 | `Differential` | **20 seeds × 5,000 random operations** (limits, markets, IOC, FOK, cancels, modifies, invalid and duplicate orders) applied to both the real book and a deliberately naive reference model (a flat vector scanned linearly). After **every** operation it requires identical trades, identical results, identical depth on both sides, and passing internal invariants. |
+| `Sim*` | the ledger checked by hand, the Avellaneda-Stoikov formula, repeatable seeds, P&L parts adding up to exact cash over 10 seeds, position limits, post-only rejects, no feedback from the strategy's own quotes into the mid it sees, informed flow costing money |
 
 `check_invariants()` walks every structure and checks that they agree: linked-list integrity, level totals and counts, strictly increasing time priority inside each level, an index that matches the book exactly, pool live count, and a book that is never crossed.
 
 The differential test was checked against a planted bug: making size-down modifies lose queue priority makes it fail on 6 of 20 seeds within milliseconds, along with the targeted unit test. CI runs the suite on GCC and Clang (Linux), Apple Clang (macOS), and under ASan + UBSan.
+
+## Market-making simulator
+
+`mm_sim` plays out one-hour sessions event by event. The strategy's quotes go through the same `OrderBook` as everyone else's orders and wait in the same price-time queues, so fills depend on real queue position.
+
+**The market.** A hidden true value follows a random walk that switches between calm and busy periods, with jumps. Four kinds of participant trade around it:
+
+| Participant | Behaviour |
+|---|---|
+| Other market makers | Post limit orders around where the value was one second ago, and cancel them after a while |
+| Noise traders | Send market orders on a random side. They are who a market maker earns from |
+| Informed traders | Know the true value, and take any quote that is wrong by more than half a tick. They are who it loses to |
+| The strategy under test | Sees only the outside mid, its own inventory and its own volatility estimate. Quotes arrive, and fills are reported back, after a delay (5 ms each way by default) |
+
+**The strategies** ([`strategy.hpp`](include/lob/sim/strategy.hpp)):
+
+- `fixed`: the same distance either side of mid.
+- `skew`: a fixed width, with both quotes shifted against the current position.
+- `avellaneda-stoikov`: the [Avellaneda and Stoikov (2008)](https://doi.org/10.1080/14697680701381228) quotes, which also widen with volatility. A constant 60 s risk horizon replaces the paper's time-to-close.
+
+### Results
+
+Each strategy's parameters came from a grid search on 100 training seeds. The table uses 400 other seeds. P&L is in tick-shares, after flattening the final position through the book.
+
+| Strategy | Mean P&L | Std dev | Mean / std dev | Losing sessions | RMS position | Avg max drawdown |
+|---|---|---|---|---|---|---|
+| fixed | 1,763 ± 220 | 4,400 | 0.40 | 32.3% | 59 | 5,108 |
+| skew | **4,518 ± 85** | 1,696 | 2.66 | 3.2% | 10 | 852 |
+| avellaneda-stoikov | 3,478 ± 51 | **1,014** | **3.43** | **1.0%** | **9** | **686** |
+
+± is one standard error. All strategies face the same seeds. The paired gain over `fixed` is +2,755 ± 219 for `skew` and +1,715 ± 212 for `avellaneda-stoikov`.
+
+![Two charts. Mean profit by quoted half spread rises from a loss at 0.5 ticks to a peak at 1.5 and falls to near zero by 3. Mean profit by latency falls for all three strategies, and the fixed spread loses money at 200 ms.](docs/market_making.png)
+
+*Shaded bands are 95% confidence intervals.*
+
+- **Managing inventory was the biggest improvement.** `fixed` drifts into large positions and then lives or dies by the next price move. Leaning quotes against the position cuts the RMS position by about 6x. It also allows a tighter quote, which wins more flow.
+- **The quoted spread is not the profit.** `skew` quotes 1.47 ticks from mid on average but keeps 0.71 per share ten seconds after the fill. Informed traders and stale quotes take the rest. At a half spread of 0.5 it fills 63% more often than at 1.5, and still loses money.
+- **Speed is worth money.** Going from 5 ms to 100 ms one way costs `skew` 36% of its P&L.
+- **Tuning overstates results.** On the training seeds `skew` scored 4.34 for mean / std dev, against 2.66 on new seeds. `avellaneda-stoikov` went from 4.27 to 3.43, and that reversed their order.
+- **Some informed flow helped `skew`.** Its P&L rises until about 10 informed arrivals per second, then falls ([data](docs/data/informed.csv)). One likely reason is that informed traders also clear other makers' stale quotes, which keeps the mid closer to the true value.
+
+### What this does not show
+
+The market is synthetic, and its parameters were chosen by hand, not fitted to real data. The numbers compare strategies inside this model and say nothing about live profit. There are no fees or rebates, other participants do not react to the strategy, and each strategy trades one symbol with one order per side.
+
+### Running it
+
+```bash
+./build/mm_sim run --strategy skew --seed 1      # one session, with P&L broken down
+./build/mm_sim compare --sessions 400            # the table above
+./build/mm_sim tune --sessions 100               # the grid search
+./build/mm_sim sweep latency --sessions 400      # CSV; also: spread, informed
+```
+
+A simulated hour is about 270,000 events and takes about 40 ms. Every session is reproducible from its seed, and each source of randomness has its own stream, so changing the strategy does not change the arrivals or the price path it faces.
+
+P&L splits exactly into quote edge, inventory and closing cost, and the tests check that the parts add up:
+
+```
+P&L                    5304 tick-shares
+  quote edge           5687   vs true value at each fill
+  inventory            -366   position x change in value
+  closing               -17   flattening through the book
+```
 
 ## Benchmarks
 
@@ -130,7 +197,8 @@ Ordered by expected impact on latency:
 2. **Open-addressing order index.** Replace `std::unordered_map` (chained buckets, one allocation per node) with a flat linear-probing table, or a direct-indexed vector when ids are dense. This targets the deep-book cancel number.
 3. **Lock-free SPSC ingress queue and a market-data publisher thread**, giving one matching thread per core with no locks.
 4. **ITCH 5.0 replay**: feed real NASDAQ historical data through the book and compare against published top-of-book.
-5. More order behavior: self-trade prevention, stop and stop-limit orders, iceberg (display quantity), post-only.
+5. **Simulator calibration**: fit arrival rates and price impact to real data instead of choosing them by hand.
+6. More order behavior in the engine: self-trade prevention, stop and stop-limit orders, iceberg (display quantity), post-only.
 
 ## Layout
 
@@ -140,9 +208,12 @@ include/lob/
   order.hpp            # Order, PriceLevel (intrusive list), OrderPool
   order_book.hpp       # OrderBook API
   matching_engine.hpp  # multi-symbol routing
+  sim/                 # simulator, strategies, P&L ledger, random streams
 src/                   # implementations
 tests/                 # GoogleTest suites incl. differential test vs reference model
 bench/bench_latency.cpp
 examples/demo.cpp
+apps/mm_sim.cpp        # simulator command line
+scripts/plot_sim.py    # draws docs/market_making.png
 .github/workflows/ci.yml
 ```
